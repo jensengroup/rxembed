@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import partial
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING
 import networkx as nx
 import numpy as np
 from rdkit import Chem
+from rdkit.Chem import rdDistGeom
 
 from rxembed.engine.seeding import prepare, seed_conformers
 from rxembed.geometry.bounds import Sampling, probe_conformer
@@ -258,20 +260,81 @@ def candidate_contacts(work, kinds):
     return tuple(c for name in kinds for c in found if c.kind == name)
 
 
+_INTRA_RING_MIN = 5
+_INTRA_RING_MAX = 6
+_SMALL_COVALENT_RING = 6
+
+
+def _intra_context(work):
+    """Build bond graph, small-ring sets and RDKit bounds matrix for intramolecular checks (haptic-metal safe)."""
+    bonds = nx.Graph(
+        (b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in work.GetBonds() if b.GetBondType() != Chem.BondType.ZERO
+    )
+    copy = Chem.RWMol(work)
+    # Detach haptic metal bonds on the bounds copy so RDKit computes ligand bounds without haptic C++ failures.
+    for metal in bound_metals(copy):
+        neighbours = [atom.GetIdx() for atom in copy.GetAtomWithIdx(metal).GetNeighbors()]
+        if any(len(site) > 1 for site in haptic_sites(copy, neighbours)):
+            for nb in neighbours:
+                copy.RemoveBond(metal, nb)
+    bounds_mol = copy.GetMol()
+    small_rings = tuple(frozenset(ring) for ring in Chem.GetSymmSSSR(bounds_mol) if len(ring) <= _SMALL_COVALENT_RING)
+    try:
+        bm = rdDistGeom.GetMoleculeBoundsMatrix(bounds_mol)
+    except RuntimeError:
+        bm = None
+    return bonds, small_rings, bm
+
+
+def _intramolecular_feasible(contact, row, bonds, small_rings, bm):
+    """Return whether an intramolecular candidate forms a geometrically feasible 5- or 6-membered pseudo-ring.
+
+    Rejects pairs sharing a small covalent ring (e.g., transannular chair/boat distortions) and checks RDKit's
+    bounds matrix for window reach and directional angle feasibility before mode enumeration.
+    """
+    if bm is None or not row.window or len(contact.site_a) != 1 or len(contact.site_b) != 1:
+        return False
+    a, b = contact.site_a[0], contact.site_b[0]
+    if any(a in ring and b in ring for ring in small_rings) or not nx.has_path(bonds, a, b):
+        return False
+    ring_size = nx.shortest_path_length(bonds, a, b) + (2 if row.via == "anchor" else 1)
+    if not (_INTRA_RING_MIN <= ring_size <= _INTRA_RING_MAX):
+        return False
+    lo, hi = row.window
+    anchor = contact.via if row.via == "anchor" and contact.via is not None else a
+    lb_ab, ub_ab = float(bm[max(anchor, b), min(anchor, b)]), float(bm[min(anchor, b), max(anchor, b)])
+    if ub_ab < lo or (row.via != "anchor" and lb_ab > hi):
+        return False
+    if not (row.orient and contact.via is not None):
+        return True
+    other = a if row.via == "anchor" else contact.via
+    d_oa = float(bm[max(other, anchor), min(other, anchor)])
+    lb_ob, ub_ob = float(bm[max(other, b), min(other, b)]), float(bm[min(other, b), max(other, b)])
+    r_ab = lo if row.via == "anchor" else max(lo, lb_ab)
+    d_ob_min = math.sqrt(d_oa**2 + r_ab**2 - 2.0 * d_oa * r_ab * math.cos(math.radians(row.orient[0])))
+    return ub_ob >= d_ob_min and (row.via != "anchor" or lb_ob <= d_oa + hi)
+
+
 def _construction_contacts(work, kinds):
-    """Choose the inter-fragment holds, hydrogen budget and seed references from eligible candidates.
+    """Choose inter-fragment and feasible 5-/6-ring intramolecular holds, hydrogen budgets and seed references.
 
     Automatic requests take the first native H-bond reference, with ordinary hydrogens allocated later and protected
-    ones kept, and the most opposite sigma-hole reference. The strongest style wins on each site pair, ties keeping the
-    requested kind order.
+    ones kept, and the most opposite feasible sigma-hole reference. The strongest style wins on each site pair, ties
+    keeping the requested kind order.
     """
     pos, frag = work.GetConformer().GetPositions(), frag_map(work)
+    intra_ctx = None
     found = {}
     for candidate in candidate_contacts(work, kinds):
         contact = candidate
         row = KINDS[contact.kind]
-        if not (row.window or row.height) or len({frag[i] for i in (*contact.site_a, *contact.site_b)}) < 2:  # noqa: PLR2004
+        if not (row.window or row.height):
             continue
+        if len({frag[i] for i in (*contact.site_a, *contact.site_b)}) < 2:  # noqa: PLR2004
+            if intra_ctx is None:
+                intra_ctx = _intra_context(work)
+            if not _intramolecular_feasible(contact, row, *intra_ctx):
+                continue
         ordinary = _ordinary_hydrogens(work, contact.site_a[0]) if row.via == "anchor" else ()
         if contact.via in ordinary:
             contact = replace(contact, via=None)
@@ -635,36 +698,36 @@ def _collect_pool(pool, caps, seated, work, changed, unique):
                 unique.setdefault(_symmetry_key(work, choice, changed), choice)
 
 
-def _cooperative_pool(cands, *, explicit_kinds=False):
-    """Return contacts eligible for a joint mixed-kind grip: HB+XB in auto, or requested kinds except bare IONIC."""
+def _cooperative_pool(cands, frag, *, explicit_kinds=False):
+    """Return contacts that combine cleanly: HB+XB (or explicit non-IONIC kinds) plus 5-/6-ring intra locks."""
     allowed = {c.kind for c in cands} - {"IONIC"} if explicit_kinds else _COOPERATIVE_KINDS
-    return [c for c in cands if c.kind in allowed]
+    return [c for c in cands if c.kind in allowed or (frag[c.site_a[0]] == frag[c.site_b[0]] and c.kind != "IONIC")]
 
 
 def auto_binding_modes(work, kinds=_AUTO_KINDS, *, pair=None, max_modes=MAX_MODES, explicit_kinds=False):
     """Return up to `max_modes` binding modes on `work` (all when None), best first, as ``{label: mode}``.
 
-    Each active kind builds its own maximal donor-to-acceptor grips (bent contacts up to acceptor capacity, sigma holes
-    up to free lone pairs), and strong directional kinds (or explicitly requested kinds) also build joint mixed-kind
-    grips. Modes split reciprocals, deduplicate by symmetry and rank by `_mode_score`. For a reaction's `pair` every
-    contact is one both endpoints keep (`_kept_on_both`), acceptors start with the lone pairs its relay takes, and
-    symmetry is judged on both endpoints.
+    Builds pure single-kind grips (inter- and intra-fragment apart so an internal lock never starves substrate binding)
+    and one cooperative mixed-kind grip combining HB+XB (or explicitly requested non-IONIC kinds) with feasible
+    5-/6-ring intramolecular locks. Modes deduplicate by symmetry and rank strictly by `_mode_score`. For a reaction's
+    `pair` every contact stays valid on both endpoints (`_kept_on_both`), relay lone pairs are reserved, and symmetry
+    marks changed bonds.
     """
     validate_max_modes(max_modes)
     cands = [c for c in _construction_contacts(work, kinds) if pair is None or _kept_on_both(c, pair, work)]
     caps = {acc: _acceptor_caps(work, acc) for acc in {_acc_key(c) for c in cands}}
     seated, changed = (None, ()) if pair is None else (pair.seated, pair.changed)
+    frag = frag_map(work)
+    inter = [c for c in cands if frag[c.site_a[0]] != frag[c.site_b[0]]]
+    intra = [c for c in cands if frag[c.site_a[0]] == frag[c.site_b[0]]]
     unique: dict[str, list[Contact]] = {}
-    active = []
-    for kind in dict.fromkeys(kinds):
-        subset = [c for c in cands if c.kind == kind]
-        if subset:
-            active.append(kind)
-            _collect_pool(subset, caps, seated, work, changed, unique)
-    if len(active) > 1:
-        joint = _cooperative_pool(cands, explicit_kinds=explicit_kinds)
-        if len({c.kind for c in joint}) > 1:
-            _collect_pool(joint, caps, seated, work, changed, unique)
+    for group in (inter, intra):
+        for kind in dict.fromkeys(kinds):
+            if subset := [c for c in group if c.kind == kind]:
+                _collect_pool(subset, caps, seated, work, changed, unique)
+    joint = _cooperative_pool(cands, frag, explicit_kinds=explicit_kinds)
+    if len({c.kind for c in joint}) > 1 or (inter and intra):
+        _collect_pool(joint, caps, seated, work, changed, unique)
     ranked = sorted(unique.values(), key=partial(_mode_score, work), reverse=True)
     kept = ranked if max_modes is None else ranked[:max_modes]
     return {_mode_label(work, mode): tuple(mode) for mode in kept}
@@ -796,7 +859,7 @@ def contact_modes(disc, contacts, *, product=None, max_modes=MAX_MODES):
             "explicitly"
         ) from err
     if not modes:
-        logger.info("contacts='auto': no inter-fragment NCI binding mode detected -> plain embed")
+        logger.info("contacts='auto': no NCI binding mode detected -> plain embed")
         return {None: None}
     logger.info("contacts='auto': %d binding modes", len(modes))
     blocked = frozenset() if pair is None else pair.moving
