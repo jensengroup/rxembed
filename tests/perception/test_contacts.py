@@ -672,7 +672,39 @@ def test_intramolecular_5_and_6_ring_locks_and_metal_nci_single_path():
     assert any(f"->O{o_idx}" in lbl and "," in lbl for lbl in enone_modes)
 
     # Single path for metal isomers + NCI: rx.embed(rx.isomers(...), contacts="auto") handles both together.
-    pd_isomers = rx.isomers("[NH2](c1ccccc1O)->[Pd+2](<-[Cl-])(<-[Cl-])<-[NH3]", geometry="SPL")
+    pd_isomers = rx.isomers("[NH2](c1ccccc1C=O)->[Pd+2](<-[Cl-])(<-[Cl-])<-[NH3]", geometry="SPL")
     pd_emb = rx.embed(pd_isomers, contacts="auto", n=1, seed=1, threads=1)
     assert len(pd_emb) == 2
-    assert all(not ens.unrelaxed for ens in pd_emb)
+    assert not pd_emb.errors
+    assert all(not ens.unrelaxed and ens.tag == {"nci": "HB:N0->O8"} for ens in pd_emb)
+
+
+def test_intramolecular_geometry_and_pair_aware_contacts():
+    """Reject para-aromatic/interior sigma holes and metal CATLP/PnB; keep steering HBs with product=."""
+    # Para-methoxy phenylphosphine has no feasible intra PnB; thiourea-phosphazene rejects interior C=S...N ChB.
+    assert rx.contacts(rx.parse_smiles("COc1ccc(P(C)(C)=NC)cc1"), kinds=("PnB",)) == {}
+    assert rx.contacts(rx.parse_smiles("CP(=NC[C@@H](NC(=S)Nc1ccccc1)C)(C)C"), kinds=("ChB",)) == {}
+
+    # Metal-bound phosphines are not PnB donors, and haptic metallocenes are not CATLP donors; unbound [Na+] keeps it.
+    pd_pme3 = rx.parse_smiles("C[P](C)(C)->[Pd+2](<-[Cl-])(<-[Cl-])<-[P](C)(C)C.O=C1CCc2ccccc21")
+    assert rx.contacts(pd_pme3, kinds=("PnB",)) == {}
+    ferrocene = rx.parse_smiles(f"{FERROCENE_ONE_FACE}.O=C1CCc2ccccc21")
+    assert rx.contacts(ferrocene, kinds=("CATLP", "IONIC")) == {}
+    na_modes = rx.contacts(rx.parse_smiles("[Na+].O=C1CCc2ccccc21"))
+    assert any(c.kind == "CATLP" for mode in na_modes.values() for c in mode)
+
+    # Pair-aware rx.contacts(..., product=): keeps intra ChB:S...O across aldol while dropping CATLP,
+    # and keeps a steering inter->7-ring intra HB across morpholine addition to a spiro beta-lactone.
+    enolate = "CC(C)[C@H]1C[n+]2c(sc3ccccc32)N(/C([O-])=C/c2ccccc2)[C@H]1c1ccccc1"
+    dione = "CC1=NN(c2ccccc2)C(=O)C1=O"
+    aldolate = "CC1=NN(c2ccccc2)C(=O)[C@@]1([O-])[C@H](C(=O)N1c2sc3ccccc3[n+]2C[C@H](C(C)C)[C@@H]1c1ccccc1)c1ccccc1"
+    aldol_modes = rx.contacts(rx.parse_smiles(f"{enolate}.{dione}"), product=rx.parse_smiles(aldolate))
+    assert list(aldol_modes) == ["ChB:S7->O16"]
+
+    lactone = "CC1=NN(c2ccccc2)C(=O)[C@]12OC(=O)[C@@H]2c1ccccc1"
+    adduct = "CC1=NN(c2ccccc2)C(=O)[C@]12O[C@@]([O-])([NH+]1CCOCC1)[C@@H]2c1ccccc1"
+    add_modes = rx.contacts(rx.parse_smiles(f"C1COCCN1.{lactone}"), product=rx.parse_smiles(adduct))
+    assert "HB:N5->O17" in add_modes
+
+    with pytest.raises(ValueError, match="product="):
+        rx.contacts(rx.parse_smiles("CO.N"), product=rx.parse_smiles("C[O-].[NH4+]"), modes=False)
