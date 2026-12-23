@@ -217,7 +217,9 @@ def _fixed_inversion(query, target, points):
             continue
         if a.GetDegree() != _TETRAHEDRAL_DEGREE:
             continue
-        if any(bond.GetBondType() != Chem.BondType.SINGLE for atom in (a, b) for bond in atom.GetBonds()):
+        # A dative neighbour also occupies a position in the tag's order during native matching.
+        bonds = {bond.GetBondType() for atom in (a, b) for bond in atom.GetBonds()}
+        if not bonds <= {Chem.BondType.SINGLE, Chem.BondType.DATIVE}:
             continue
         if ranks is None:
             # Tags refer to neighbour order. Ignore bond orders, maps and attached H counts

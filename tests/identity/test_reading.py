@@ -250,10 +250,14 @@ def test_each_verb_reads_one_identity_from_each_representation():
 
 def test_fixed_hand_beside_symmetric_substituents():
     """Reject the reflected centre even among many equivalent methyl hydrogens."""
-    mol = embedded("CC(C)(C)c1cc(C(C)(C)C)cc(C(C)(C)C)c1[C@H](F)Cl")
-    rx.identity(mol)
-    with pytest.raises(ValueError, match="disagree"):
-        rx.identity(_mirrored(mol))
+    for mol in (
+        embedded("CC(C)(C)c1cc(C(C)(C)C)cc(C(C)(C)C)c1[C@H](F)Cl"),
+        # Only one of the bridging nitrogen's two metal neighbours binds chloride.
+        _embedded("CC(C)(C)[N@-](CC(C)(C)C(C)(C)C)(->[Mn+])->[Mn+]<-[Cl-]"),
+    ):
+        rx.identity(mol)
+        with pytest.raises(ValueError, match="disagree"):
+            rx.identity(_mirrored(mol))
 
 
 def test_reflection_can_exchange_equivalent_arms():

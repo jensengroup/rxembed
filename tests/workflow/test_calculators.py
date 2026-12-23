@@ -26,6 +26,7 @@ def fake_xtb(tmp_path, monkeypatch):
 
     It stands in for the executable `XTB` runs when ``$XTB_EXE`` is unset, which finds ``xtb`` on PATH.
     """
+    monkeypatch.delenv("XTB_EXE", raising=False)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
     def install(*lines):
